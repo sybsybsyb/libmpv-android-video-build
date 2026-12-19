@@ -1,0 +1,338 @@
+diff --git a/ffmpeg.c b/ffmpeg.c
+index ee76e4f..001b339 100644
+--- a/ffmpeg.c
++++ b/ffmpeg.c
+@@ -3074,16 +3074,12 @@ static int init_output_stream_streamcopy(OutputStream *ost)
+     else
+         ost->st->avg_frame_rate = ist->st->avg_frame_rate;
+ 
+-    ret = avformat_transfer_internal_stream_timing_info(of->format, ost->st, ist->st, copy_tb);
+-    if (ret < 0)
+-        return ret;
+-
+     // copy timebase while removing common factors
+     if (ost->st->time_base.num <= 0 || ost->st->time_base.den <= 0) {
+         if (ost->frame_rate.num)
+             ost->st->time_base = av_inv_q(ost->frame_rate);
+         else
+-            ost->st->time_base = av_add_q(av_stream_get_codec_timebase(ost->st), (AVRational){0, 1});
++            ost->st->time_base = av_add_q(ist->st->time_base, (AVRational){0, 1});
+     }
+ 
+     // copy estimated duration as a hint to the muxer
+@@ -3234,9 +3230,15 @@ static int init_output_stream_encode(OutputStream *ost, AVFrame *frame)
+             !ost->frame_rate.den))
+             ost->frame_rate = ost->max_frame_rate;
+ 
+-        if (enc_ctx->codec->supported_framerates && !ost->force_fps) {
+-            int idx = av_find_nearest_q_idx(ost->frame_rate, enc_ctx->codec->supported_framerates);
+-            ost->frame_rate = enc_ctx->codec->supported_framerates[idx];
++        if (!ost->force_fps) {
++            const AVRational *supported_framerates = NULL;
++
++            avcodec_get_supported_config(enc_ctx, NULL, AV_CODEC_CONFIG_FRAME_RATE, 0,
++                                         (const void **)&supported_framerates, NULL);
++            if (supported_framerates) {
++                int idx = av_find_nearest_q_idx(ost->frame_rate, supported_framerates);
++                ost->frame_rate = supported_framerates[idx];
++            }
+         }
+         // reduce frame rate for mpeg4 to be within the spec limits
+         if (enc_ctx->codec_id == AV_CODEC_ID_MPEG4) {
+diff --git a/ffmpeg_filter.c b/ffmpeg_filter.c
+index 134368e..8b08e74 100644
+--- a/ffmpeg_filter.c
++++ b/ffmpeg_filter.c
+@@ -53,33 +53,35 @@ static const enum AVPixelFormat *get_compliance_normal_pix_fmts(const AVCodec *c
+ }
+ 
+ static enum AVPixelFormat
+-choose_pixel_fmt(const AVCodec *codec, enum AVPixelFormat target,
+-                 int strict_std_compliance)
++choose_pixel_fmt(const AVCodecContext *avctx, enum AVPixelFormat target)
+ {
+-    if (codec && codec->pix_fmts) {
+-        const enum AVPixelFormat *p = codec->pix_fmts;
+-        const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(target);
+-        //FIXME: This should check for AV_PIX_FMT_FLAG_ALPHA after PAL8 pixel format without alpha is implemented
+-        int has_alpha = desc ? desc->nb_components % 2 == 0 : 0;
+-        enum AVPixelFormat best= AV_PIX_FMT_NONE;
+-
+-        if (strict_std_compliance > FF_COMPLIANCE_UNOFFICIAL) {
+-            p = get_compliance_normal_pix_fmts(codec, p);
+-        }
+-        for (; *p != AV_PIX_FMT_NONE; p++) {
+-            best = av_find_best_pix_fmt_of_2(best, *p, target, has_alpha, NULL);
+-            if (*p == target)
+-                break;
+-        }
+-        if (*p == AV_PIX_FMT_NONE) {
+-            if (target != AV_PIX_FMT_NONE)
+-                av_log(NULL, AV_LOG_WARNING,
+-                       "Incompatible pixel format '%s' for codec '%s', auto-selecting format '%s'\n",
+-                       av_get_pix_fmt_name(target),
+-                       codec->name,
+-                       av_get_pix_fmt_name(best));
+-            return best;
+-        }
++    const enum AVPixelFormat *p = NULL;
++    const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(target);
++    //FIXME: This should check for AV_PIX_FMT_FLAG_ALPHA after PAL8 pixel format without alpha is implemented
++    int has_alpha = desc ? desc->nb_components % 2 == 0 : 0;
++    enum AVPixelFormat best = AV_PIX_FMT_NONE;
++    int ret;
++
++    ret = avcodec_get_supported_config(avctx, NULL, AV_CODEC_CONFIG_PIX_FORMAT, 0,
++                                       (const void **)&p, NULL);
++    if (ret < 0)
++        return AV_PIX_FMT_NONE;
++    if (!p)
++        return target;
++
++    for (; *p != AV_PIX_FMT_NONE; p++) {
++        best = av_find_best_pix_fmt_of_2(best, *p, target, has_alpha, NULL);
++        if (*p == target)
++            break;
++    }
++    if (*p == AV_PIX_FMT_NONE) {
++        if (target != AV_PIX_FMT_NONE)
++            av_log(NULL, AV_LOG_WARNING,
++                   "Incompatible pixel format '%s' for codec '%s', auto-selecting format '%s'\n",
++                   av_get_pix_fmt_name(target),
++                   avctx->codec->name,
++                   av_get_pix_fmt_name(best));
++        return best;
+     }
+     return target;
+ }
+@@ -104,15 +106,13 @@ static const char *choose_pix_fmts(OutputFilter *ofilter, AVBPrint *bprint)
+         return av_get_pix_fmt_name(ost->enc_ctx->pix_fmt);
+     }
+     if (ost->enc_ctx->pix_fmt != AV_PIX_FMT_NONE) {
+-        return av_get_pix_fmt_name(choose_pixel_fmt(enc->codec, enc->pix_fmt,
+-                                                    ost->enc_ctx->strict_std_compliance));
+-    } else if (enc->codec->pix_fmts) {
+-        const enum AVPixelFormat *p;
+-
+-        p = enc->codec->pix_fmts;
+-        if (ost->enc_ctx->strict_std_compliance > FF_COMPLIANCE_UNOFFICIAL) {
+-            p = get_compliance_normal_pix_fmts(enc->codec, p);
+-        }
++        return av_get_pix_fmt_name(choose_pixel_fmt(enc, enc->pix_fmt));
++    } else {
++        const enum AVPixelFormat *p = NULL;
++        int ret = avcodec_get_supported_config(enc, NULL, AV_CODEC_CONFIG_PIX_FORMAT, 0,
++                                               (const void **)&p, NULL);
++        if (ret < 0 || !p)
++            return NULL;
+ 
+         for (; *p != AV_PIX_FMT_NONE; p++) {
+             const char *name = av_get_pix_fmt_name(*p);
+@@ -121,8 +121,7 @@ static const char *choose_pix_fmts(OutputFilter *ofilter, AVBPrint *bprint)
+         if (!av_bprint_is_complete(bprint))
+             report_and_exit(AVERROR(ENOMEM));
+         return bprint->str;
+-    } else
+-        return NULL;
++    }
+ }
+ 
+ /* Define a function for appending a list of allowed formats
+diff --git a/ffmpeg_mux_init.c b/ffmpeg_mux_init.c
+index 8a0ea3d..99dda26 100644
+--- a/ffmpeg_mux_init.c
++++ b/ffmpeg_mux_init.c
+@@ -1724,7 +1724,7 @@ static void of_add_metadata(OutputFile *of, AVFormatContext *oc,
+ 
+ static void set_channel_layout(OutputFilter *f, OutputStream *ost)
+ {
+-    const AVCodec *c = ost->enc_ctx->codec;
++    const AVChannelLayout *ch_layouts = NULL;
+     int i, err;
+ 
+     if (ost->enc_ctx->ch_layout.order != AV_CHANNEL_ORDER_UNSPEC) {
+@@ -1736,7 +1736,10 @@ static void set_channel_layout(OutputFilter *f, OutputStream *ost)
+     }
+ 
+     /* Requested layout is of order UNSPEC */
+-    if (!c->ch_layouts) {
++    err = avcodec_get_supported_config(ost->enc_ctx, NULL,
++                                       AV_CODEC_CONFIG_CHANNEL_LAYOUT, 0,
++                                       (const void **)&ch_layouts, NULL);
++    if (err < 0 || !ch_layouts) {
+         /* Use the default native layout for the requested amount of channels when the
+            encoder doesn't have a list of supported layouts */
+         av_channel_layout_default(&f->ch_layout, ost->enc_ctx->ch_layout.nb_channels);
+@@ -1744,13 +1747,13 @@ static void set_channel_layout(OutputFilter *f, OutputStream *ost)
+     }
+     /* Encoder has a list of supported layouts. Pick the first layout in it with the
+        same amount of channels as the requested layout */
+-    for (i = 0; c->ch_layouts[i].nb_channels; i++) {
+-        if (c->ch_layouts[i].nb_channels == ost->enc_ctx->ch_layout.nb_channels)
++    for (i = 0; ch_layouts[i].nb_channels; i++) {
++        if (ch_layouts[i].nb_channels == ost->enc_ctx->ch_layout.nb_channels)
+             break;
+     }
+-    if (c->ch_layouts[i].nb_channels) {
++    if (ch_layouts[i].nb_channels) {
+         /* Use it if one is found */
+-        err = av_channel_layout_copy(&f->ch_layout, &c->ch_layouts[i]);
++        err = av_channel_layout_copy(&f->ch_layout, &ch_layouts[i]);
+         if (err < 0)
+             report_and_exit(AVERROR(ENOMEM));
+         return;
+@@ -2300,7 +2303,6 @@ int of_open(const OptionsContext *o, const char *filename)
+ 
+         /* set the filter output constraints */
+         if (ost->filter) {
+-            const AVCodec *c = ost->enc_ctx->codec;
+             OutputFilter *f = ost->filter;
+             switch (ost->enc_ctx->codec_type) {
+             case AVMEDIA_TYPE_VIDEO:
+@@ -2310,24 +2312,32 @@ int of_open(const OptionsContext *o, const char *filename)
+                 if (ost->enc_ctx->pix_fmt != AV_PIX_FMT_NONE) {
+                     f->format = ost->enc_ctx->pix_fmt;
+                 } else {
+-                    f->formats = c->pix_fmts;
++                    avcodec_get_supported_config(ost->enc_ctx, NULL,
++                                                 AV_CODEC_CONFIG_PIX_FORMAT, 0,
++                                                 (const void **)&f->formats, NULL);
+                 }
+                 break;
+             case AVMEDIA_TYPE_AUDIO:
+                 if (ost->enc_ctx->sample_fmt != AV_SAMPLE_FMT_NONE) {
+                     f->format = ost->enc_ctx->sample_fmt;
+                 } else {
+-                    f->formats = c->sample_fmts;
++                    avcodec_get_supported_config(ost->enc_ctx, NULL,
++                                                 AV_CODEC_CONFIG_SAMPLE_FORMAT, 0,
++                                                 (const void **)&f->formats, NULL);
+                 }
+                 if (ost->enc_ctx->sample_rate) {
+                     f->sample_rate = ost->enc_ctx->sample_rate;
+                 } else {
+-                    f->sample_rates = c->supported_samplerates;
++                    avcodec_get_supported_config(ost->enc_ctx, NULL,
++                                                 AV_CODEC_CONFIG_SAMPLE_RATE, 0,
++                                                 (const void **)&f->sample_rates, NULL);
+                 }
+                 if (ost->enc_ctx->ch_layout.nb_channels) {
+                     set_channel_layout(f, ost);
+-                } else if (c->ch_layouts) {
+-                    f->ch_layouts = c->ch_layouts;
++                } else {
++                    avcodec_get_supported_config(ost->enc_ctx, NULL,
++                                                 AV_CODEC_CONFIG_CHANNEL_LAYOUT, 0,
++                                                 (const void **)&f->ch_layouts, NULL);
+                 }
+                 break;
+             default:
+diff --git a/ffprobe.c b/ffprobe.c
+index 26c2561..659c4a9 100644
+--- a/ffprobe.c
++++ b/ffprobe.c
+@@ -3014,8 +3014,10 @@ static int show_stream(WriterContext *w, AVFormatContext *fmt_ctx, int stream_id
+         if (dec_ctx) {
+             print_int("coded_width",  dec_ctx->coded_width);
+             print_int("coded_height", dec_ctx->coded_height);
+-            print_int("closed_captions", !!(dec_ctx->properties & FF_CODEC_PROPERTY_CLOSED_CAPTIONS));
+-            print_int("film_grain", !!(dec_ctx->properties & FF_CODEC_PROPERTY_FILM_GRAIN));
++            // FFmpeg 9 removed AVCodecContext.properties; these are now
++            // detected from decoded frame side data in newer ffprobe.
++            print_int("closed_captions", 0);
++            print_int("film_grain", 0);
+         }
+         print_int("has_b_frames", par->video_delay);
+         sar = av_guess_sample_aspect_ratio(fmt_ctx, stream, NULL);
+diff --git a/opt_common.c b/opt_common.c
+index f742d5e..3f48be0 100644
+--- a/opt_common.c
++++ b/opt_common.c
+@@ -282,6 +282,22 @@ int show_buildconf(void *optctx, const char *opt, const char *arg)
+         av_log(NULL, AV_LOG_STDERR, "\n");                                                        \
+     }                                                                        \
+ 
++#define PRINT_CODEC_CONFIG(codec, config, type, list_name, get_name)     \
++    do {                                                                 \
++        const type *p = NULL;                                            \
++        int nb = 0;                                                      \
++        avcodec_get_supported_config(NULL, codec, config, 0,             \
++                                     (const void **)&p, &nb);            \
++        if (p) {                                                         \
++            av_log(NULL, AV_LOG_STDERR, "    Supported " list_name ":"); \
++            for (int i = 0; i < nb; i++) {                               \
++                get_name(p[i]);                                          \
++                av_log(NULL, AV_LOG_STDERR, " %s", name);                \
++            }                                                            \
++            av_log(NULL, AV_LOG_STDERR, "\n");                           \
++        }                                                                \
++    } while (0)
++
+ static void print_codec(const AVCodec *c)
+ {
+     int encoder = av_codec_is_encoder(c);
+@@ -350,34 +366,39 @@ static void print_codec(const AVCodec *c)
+         av_log(NULL, AV_LOG_STDERR, "\n");
+     }
+ 
+-    if (c->supported_framerates) {
+-        const AVRational *fps = c->supported_framerates;
+-
+-        av_log(NULL, AV_LOG_STDERR, "    Supported framerates:");
+-        while (fps->num) {
+-            av_log(NULL, AV_LOG_STDERR, " %d/%d", fps->num, fps->den);
+-            fps++;
++    {
++        const AVRational *fps = NULL;
++        int nb = 0;
++        avcodec_get_supported_config(NULL, c, AV_CODEC_CONFIG_FRAME_RATE, 0,
++                                     (const void **)&fps, &nb);
++        if (fps) {
++            av_log(NULL, AV_LOG_STDERR, "    Supported framerates:");
++            for (int i = 0; i < nb; i++)
++                av_log(NULL, AV_LOG_STDERR, " %d/%d", fps[i].num, fps[i].den);
++            av_log(NULL, AV_LOG_STDERR, "\n");
+         }
+-        av_log(NULL, AV_LOG_STDERR, "\n");
+     }
+-    PRINT_CODEC_SUPPORTED(c, pix_fmts, enum AVPixelFormat, "pixel formats",
+-                          AV_PIX_FMT_NONE, GET_PIX_FMT_NAME);
+-    PRINT_CODEC_SUPPORTED(c, supported_samplerates, int, "sample rates", 0,
+-                          GET_SAMPLE_RATE_NAME);
+-    PRINT_CODEC_SUPPORTED(c, sample_fmts, enum AVSampleFormat, "sample formats",
+-                          AV_SAMPLE_FMT_NONE, GET_SAMPLE_FMT_NAME);
+-
+-    if (c->ch_layouts) {
+-        const AVChannelLayout *p = c->ch_layouts;
+-
+-        av_log(NULL, AV_LOG_STDERR, "    Supported channel layouts:");
+-        while (p->nb_channels) {
+-            char name[128];
+-            av_channel_layout_describe(p, name, sizeof(name));
+-            av_log(NULL, AV_LOG_STDERR, " %s", name);
+-            p++;
++    PRINT_CODEC_CONFIG(c, AV_CODEC_CONFIG_PIX_FORMAT, enum AVPixelFormat,
++                       "pixel formats", GET_PIX_FMT_NAME);
++    PRINT_CODEC_CONFIG(c, AV_CODEC_CONFIG_SAMPLE_RATE, int, "sample rates",
++                       GET_SAMPLE_RATE_NAME);
++    PRINT_CODEC_CONFIG(c, AV_CODEC_CONFIG_SAMPLE_FORMAT, enum AVSampleFormat,
++                       "sample formats", GET_SAMPLE_FMT_NAME);
++
++    {
++        const AVChannelLayout *p = NULL;
++        int nb = 0;
++        avcodec_get_supported_config(NULL, c, AV_CODEC_CONFIG_CHANNEL_LAYOUT, 0,
++                                     (const void **)&p, &nb);
++        if (p) {
++            av_log(NULL, AV_LOG_STDERR, "    Supported channel layouts:");
++            for (int i = 0; i < nb; i++) {
++                char name[128];
++                av_channel_layout_describe(&p[i], name, sizeof(name));
++                av_log(NULL, AV_LOG_STDERR, " %s", name);
++            }
++            av_log(NULL, AV_LOG_STDERR, "\n");
+         }
+-        av_log(NULL, AV_LOG_STDERR, "\n");
+     }
+ 
+     if (c->priv_class) {
