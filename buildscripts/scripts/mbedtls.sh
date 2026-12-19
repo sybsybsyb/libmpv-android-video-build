@@ -14,5 +14,10 @@ fi
 
 $0 clean # separate building not supported, always clean
 
-make CFLAGS=-fPIC CXXFLAGS=-fPIC -j$cores no_test
-make CFLAGS=-fPIC CXXFLAGS=-fPIC DESTDIR="$prefix_dir" install
+make CFLAGS=-fPIC CXXFLAGS=-fPIC -j$cores lib
+
+# install libraries and headers manually: the upstream install target depends on
+# "no_test", which also builds the test programs and needs python jinja2
+mkdir -p "$prefix_dir/include" "$prefix_dir/lib"
+cp -r include/mbedtls include/psa "$prefix_dir/include/"
+cp library/libmbedtls.a library/libmbedx509.a library/libmbedcrypto.a "$prefix_dir/lib/"
